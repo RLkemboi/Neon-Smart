@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Audio Reactive Lighting</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🎵 Audio Reactive Lighting</h1>
+            <p class="subtitle">Web Edition — Multi-User Real-Time Audio Analysis</p>
+        </header>
+
+        <section class="controls">
+            <button id="startBtn" class="btn-primary">▶ Start Audio Analysis</button>
+            <div id="status" class="status">Click Start to enable microphone access</div>
+        </section>
+
+        <section class="metrics-grid">
+            <div class="metric-card">
+                <div class="metric-label">Energy</div>
+                <div class="metric-value" id="energyVal">0.000</div>
+                <div class="metric-bar"><div id="energyBar"></div></div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-label">Bass</div>
+                <div class="metric-value" id="bassVal">0.000</div>
+                <div class="metric-bar"><div id="bassBar"></div></div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-label">Onset</div>
+                <div class="metric-value" id="onsetVal">0.000</div>
+                <div class="metric-bar"><div id="onsetBar"></div></div>
+            </div>
+        </section>
+
+        <section class="session-info">
+            <div>Session ID: <span id="sessionId" class="code">-</span></div>
+            <div>Active Sessions: <span id="activeSessions" class="code">0</span></div>
+            <div>WebSocket: <span id="wsStatus" class="code">Disconnected</span></div>
+        </section>
+
+        <section class="events">
+            <h2>Live Events</h2>
+            <div id="eventsList" class="events-list"></div>
+        </section>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
