@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NEON Light Simulator</title>
+    <link rel="stylesheet" href="/static/simulator.css">
+</head>
+<body>
+    <canvas id="bgCanvas"></canvas>
+    <canvas id="ledCanvas"></canvas>
+
+    <!-- No Signal Overlay -->
+    <div id="noSignal" class="no-signal">
+        <div class="no-signal-box">
+            <div class="no-signal-icon">📡</div>
+            <div class="no-signal-title">NO AUDIO SIGNAL</div>
+            <div class="no-signal-text">
+                Waiting for audio features from an analyzer.<br>
+                Choose one:
+            </div>
+            <ul class="no-signal-list">
+                <li>Open <a href="/">the main page</a> and click <b>Start</b></li>
+                <li>Or run: <code>python audio_analyzer.py --stream</code></li>
+            </ul>
+        </div>
+    </div>
+
+    <!-- HUD -->
+    <div id="hud" class="hud">
+        <div class="hud-top">
+            <div class="hud-left">
+                <div class="hud-title">NEON LIGHT SIMULATOR</div>
+                <div class="hud-status">
+                    <span id="connDot" class="dot"></span>
+                    <span id="connText">Disconnected</span>
+                </div>
+                <div class="hud-fps">FPS: <span id="fpsVal">0</span></div>
+            </div>
+            <div class="hud-right">
+                <div class="metric low">LOW: <span id="hudLow">0.000</span></div>
+                <div class="metric mid">MID: <span id="hudMid">0.000</span></div>
+                <div class="metric high">HIGH: <span id="hudHigh">0.000</span></div>
+                <div class="metric">Energy: <span id="hudEnergy">0.000</span></div>
+                <div class="metric">Bass: <span id="hudBass">0.000</span></div>
+                <div class="metric">Onset: <span id="hudOnset">0.000</span></div>
+                <div class="metric">Source: <span id="hudSource">-</span></div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/simulator.js"></script>
+</body>
+</html>

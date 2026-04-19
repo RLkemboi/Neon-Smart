@@ -131,6 +131,20 @@ async def root():
         return HTMLResponse(content=f.read())
 
 
+@app.get("/simulator")
+async def simulator():
+    """Serve the light simulator page."""
+    with open("static/simulator.html", encoding="utf-8") as f:
+        return HTMLResponse(content=f.read())
+
+
+@app.get("/graphs")
+async def graphs():
+    """Serve the live frequency graphs page."""
+    with open("static/graphs.html", encoding="utf-8") as f:
+        return HTMLResponse(content=f.read())
+
+
 @app.get("/api/stats")
 async def stats():
     """Get current server statistics."""
@@ -174,6 +188,9 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                     "bass": data.get("bass", 0.0),
                     "onset": data.get("onset", 0.0),
                     "beat": data.get("beat", False),
+                    "bands": data.get("bands", {}),
+                    "band_events": data.get("band_events", []),
+                    "silent": data.get("silent", False),
                 }
                 manager.last_features[client_id] = features
 
@@ -182,6 +199,17 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                     "type": "ack",
                     "active_sessions": len(manager.connections),
                 })
+
+                # Broadcast features to all connected simulators / listeners
+                broadcast_msg = {
+                    "type": "features_broadcast",
+                    "client_id": client_id,
+                    "features": features,
+                }
+                await manager.broadcast(broadcast_msg, exclude=client_id)
+                # Debug: log broadcast
+                if features.get("beat") or features.get("band_events"):
+                    print(f"[Broadcast] From {client_id}: bands={features.get('bands', {})}, events={features.get('band_events', [])}")
 
                 # If this client detected a beat, broadcast it globally
                 if features["beat"]:

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NEON Frequency Graphs</title>
+    <link rel="stylesheet" href="/static/graphs.css">
+</head>
+<body>
+    <div class="header">
+        <h1>📊 Live Frequency Analysis</h1>
+        <div class="legend">
+            <span class="legend-item low"><span class="dot"></span> LOW (20–250 Hz)</span>
+            <span class="legend-item mid"><span class="dot"></span> MID (250–4000 Hz)</span>
+            <span class="legend-item high"><span class="dot"></span> HIGH (4000+ Hz)</span>
+            <span class="legend-item beat"><span class="dot"></span> BEAT</span>
+        </div>
+    </div>
+
+    <div class="stats-bar">
+        <span>Source: <b id="sourceId">-</b></span>
+        <span>LOW: <b id="valLow" class="low">0.000</b></span>
+        <span>MID: <b id="valMid" class="mid">0.000</b></span>
+        <span>HIGH: <b id="valHigh" class="high">0.000</b></span>
+        <span>Energy: <b id="valEnergy">0.000</b></span>
+        <span id="connStatus" class="disconnected">● Disconnected</span>
+    </div>
+
+    <canvas id="graphCanvas"></canvas>
+
+    <script src="/static/graphs.js"></script>
+</body>
+</html>

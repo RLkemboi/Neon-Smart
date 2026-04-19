@@ -231,6 +231,40 @@ class BrowserAudioAnalyzer {
         return totalSum > 0 ? bassSum / totalSum : 0;
     }
 
+    getBands(freqData) {
+        const nyquist = this.sampleRate / 2;
+        const binCount = freqData.length;
+
+        const lowStart = Math.floor(20 / nyquist * binCount);
+        const lowEnd = Math.ceil(250 / nyquist * binCount);
+        const midEnd = Math.ceil(4000 / nyquist * binCount);
+
+        let lowSum = 0, midSum = 0, highSum = 0, totalSum = 0;
+        let lowCount = 0, midCount = 0, highCount = 0;
+
+        for (let i = 0; i < binCount; i++) {
+            const linear = Math.pow(10, freqData[i] / 20);
+            totalSum += linear;
+            if (i >= lowStart && i < lowEnd) {
+                lowSum += linear;
+                lowCount++;
+            } else if (i >= lowEnd && i < midEnd) {
+                midSum += linear;
+                midCount++;
+            } else if (i >= midEnd) {
+                highSum += linear;
+                highCount++;
+            }
+        }
+
+        const totalMean = totalSum / binCount + 1e-10;
+        return {
+            low: lowCount > 0 ? (lowSum / lowCount) / totalMean : 0,
+            mid: midCount > 0 ? (midSum / midCount) / totalMean : 0,
+            high: highCount > 0 ? (highSum / highCount) / totalMean : 0,
+        };
+    }
+
     getOnset(freqData) {
         const binCount = freqData.length;
         const spectrum = new Float32Array(binCount);
@@ -299,6 +333,8 @@ class BrowserAudioAnalyzer {
         const bass = this.getBassIntensity(freqData);
         const onset = this.getOnset(freqData);
         const beat = this.detectBeat(onset);
+        const bands = this.getBands(freqData);
+        const silent = energy < 0.0015 || (bands.low < 0.02 && bands.mid < 0.02 && bands.high < 0.02);
 
         this.updateUI(energy, bass, onset);
 
@@ -319,6 +355,8 @@ class BrowserAudioAnalyzer {
             bass: bass,
             onset: onset,
             beat: beat,
+            bands: bands,
+            silent: silent,
             timestamp: performance.now() / 1000,
         });
 

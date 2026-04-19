@@ -1,153 +1,352 @@
 """
-Audio Analysis Engine v1.0
+Audio Analysis Engine v2.5
 ==========================
 Real-time feature extraction for audio-reactive lighting systems.
+Uses sounddevice for robust capture on Windows.
 
 Features:
-    - Bass intensity (low-frequency energy ratio)
-    - Overall energy (RMS volume)
-    - Beat detection (adaptive spectral flux)
+    - Multi-band frequency analysis (LOW / MID / HIGH)
+    - Per-band event detection with combined output
+    - Silence calibration + absolute floor gating
+    - Classic features: bass, energy, beat (preserved)
+    - Windows WASAPI loopback support (via --loopback)
 
 Designed as a clean foundation for future AI lighting integration.
 """
 
-import numpy as np
-import pyaudio
+import argparse
+import asyncio
+import json
+import queue
+import threading
 import time
 from collections import deque
-from typing import Dict
+from typing import Dict, List
 
+import numpy as np
+import sounddevice as sd
+
+
+# ===================================================================
+#  Feature Streamer (WebSocket client in background thread)
+# ===================================================================
+
+class FeatureStreamer:
+    """Sends feature dicts to the FastAPI WebSocket server."""
+
+    def __init__(self, uri: str):
+        self.uri = uri
+        self._q: queue.Queue[dict] = queue.Queue(maxsize=10)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        asyncio.run(self._loop())
+
+    async def _loop(self) -> None:
+        import websockets
+        while True:
+            try:
+                async with websockets.connect(self.uri) as ws:
+                    print(f"[Streamer] Connected to {self.uri}")
+                    while True:
+                        features = await asyncio.to_thread(self._q.get)
+                        await ws.send(json.dumps({"type": "features", **features}))
+            except Exception as e:
+                print(f"[Streamer] Connection error: {e}. Retrying in 3s...")
+                await asyncio.sleep(3)
+
+    def send(self, features: dict) -> None:
+        if self._q.full():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+        self._q.put(features)
+
+
+# ===================================================================
+#  Audio Analyzer
+# ===================================================================
 
 class AudioAnalyzer:
-    """
-    Real-time audio analyzer.
+    """Real-time audio analyzer with multi-band frequency analysis."""
 
-    Captures live microphone audio and extracts rhythmic features
-    useful for driving lighting effects.
-    """
+    # Audio I/O
+    CHUNK: int = 2048
+    CHANNELS: int = 1
+    RATE: int = 44100
 
-    # -------------------- Audio I/O Settings --------------------
-    CHUNK: int = 2048              # Samples per frame (~46 ms @ 44.1 kHz)
-    FORMAT = pyaudio.paFloat32     # 32-bit float samples
-    CHANNELS: int = 1              # Mono capture
-    RATE: int = 44100              # Sample rate (Hz)
+    # Frequency Bands (Hz)
+    BAND_LOW: tuple = (20, 250)
+    BAND_MID: tuple = (250, 4000)
+    BAND_HIGH: tuple = (4000, None)
 
-    # -------------------- Analysis Settings --------------------
-    BASS_FREQ: tuple = (20, 150)   # Bass frequency range in Hz
-    BASS_THRESHOLD: float = 0.30   # Bass ratio threshold (0.0 - 1.0)
-    ENERGY_THRESHOLD: float = 0.05 # RMS energy threshold (0.0 - 1.0)
-    BEAT_COOLDOWN: float = 0.25    # Minimum seconds between beats
+    # Legacy detection
+    BASS_FREQ: tuple = (20, 150)
+    BASS_THRESHOLD: float = 0.30
+    ENERGY_THRESHOLD: float = 0.05
+    BEAT_COOLDOWN: float = 0.25
 
-    def __init__(self):
-        """Initialize audio stream and analysis state."""
-        # Beat-detection state
+    # Band detection tuning
+    LOW_SPIKE_MULT: float = 1.6
+    HIGH_SPIKE_MULT: float = 2.0
+    MID_SUSTAINED_THRESH: float = 0.10
+    MID_SUSTAINED_FRAMES: int = 5
+
+    # Absolute minimums — prevents triggering on statistical noise
+    LOW_ABS_MIN: float = 0.08
+    MID_ABS_MIN: float = 0.06
+    HIGH_ABS_MIN: float = 0.04
+
+    # Silence gate
+    SILENCE_MULT: float = 1.2
+    ABSOLUTE_SILENCE_ENERGY: float = 0.0005
+    CALIBRATION_FRAMES: int = 50
+
+    def __init__(self, streamer: FeatureStreamer | None = None, loopback: bool = False):
+        self.streamer = streamer
+
+        # Legacy state
         self.last_beat_time: float = 0.0
         self.prev_spectrum: np.ndarray | None = None
         self.onset_history: deque[float] = deque(maxlen=20)
 
-        # Initialize PyAudio input stream
-        self._pa = pyaudio.PyAudio()
-        self._stream = self._pa.open(
-            format=self.FORMAT,
+        # Multi-band state
+        self.band_histories: dict[str, deque[float]] = {
+            "low": deque(maxlen=20),
+            "mid": deque(maxlen=20),
+            "high": deque(maxlen=20),
+        }
+        self.prev_band_levels: dict[str, float] = {"low": 0.0, "mid": 0.0, "high": 0.0}
+        self.silence_floor: dict | None = None
+        self.silence_frame_count: int = 0
+
+        # sounddevice setup
+        self.device_index = self._get_input_device(loopback=loopback)
+        device_info = sd.query_devices(self.device_index)
+        self.RATE = int(device_info.get("default_samplerate", 44100))
+        self.CHANNELS = device_info.get("max_input_channels", 1)
+        
+        print(f"🎧 Capturing from: [{self.device_index}] {device_info['name']}")
+        print(f"   Specs: {self.RATE} Hz, {self.CHANNELS} channels")
+
+        self.audio_q = queue.Queue()
+        self._stream = sd.InputStream(
+            device=self.device_index,
             channels=self.CHANNELS,
-            rate=self.RATE,
-            input=True,
-            frames_per_buffer=self.CHUNK,
+            samplerate=self.RATE,
+            blocksize=self.CHUNK,
+            callback=self._audio_callback
         )
 
+    def _audio_callback(self, indata, frames, time, status):
+        if status:
+            print(f"   [Audio Status] {status}")
+        self.audio_q.put(indata.copy())
+
+    def _get_input_device(self, loopback: bool) -> int | None:
+        if loopback:
+            print("🔍 Searching for WASAPI loopback devices...")
+            devices = sd.query_devices()
+            # Try to find Stereo Mix or FxSound or any WASAPI device with input channels
+            for i, d in enumerate(devices):
+                name = d['name'].lower()
+                if d['max_input_channels'] > 0 and ("stereo mix" in name or "loopback" in name or "fxsound" in name):
+                    print(f"   ✓ Found: [{i}] {d['name']}")
+                    return i
+            print("   ⚠️ No loopback device found. Falling back to default input.")
+        
+        default = sd.default.device[0]
+        if default == -1: # No default found?
+            return 0
+        return default
+
     # ------------------------------------------------------------------
-    #  Feature Extraction
+    #  I/O & Spectrum
     # ------------------------------------------------------------------
 
-    def _spectrum(self, frame: np.ndarray) -> np.ndarray:
-        """Compute magnitude spectrum using a Hann window to reduce leakage."""
+    def get_audio_input(self) -> np.ndarray:
+        # Blocks until a chunk is available
+        data = self.audio_q.get()
+        # Average to mono
+        if self.CHANNELS > 1:
+            data = np.mean(data, axis=1)
+        else:
+            data = data.flatten()
+        return data
+
+    def compute_fft(self, frame: np.ndarray) -> np.ndarray:
         window = np.hanning(len(frame))
         return np.abs(np.fft.rfft(frame * window))
 
-    def extract_bass(self, frame: np.ndarray) -> float:
-        """
-        Extract normalized bass intensity.
+    def get_frequencies(self, frame_len: int) -> np.ndarray:
+        return np.fft.rfftfreq(frame_len, 1.0 / self.RATE)
 
-        Returns the ratio of low-frequency energy (20–150 Hz) to total
-        spectral energy. This is robust against overall volume changes.
-        """
-        spec = self._spectrum(frame)
-        freqs = np.fft.rfftfreq(len(frame), 1.0 / self.RATE)
+    # ------------------------------------------------------------------
+    #  Frequency Band Splitting
+    # ------------------------------------------------------------------
 
+    def split_frequency_bands(
+        self, spectrum: np.ndarray, freqs: np.ndarray
+    ) -> dict[str, float]:
+        total_energy = np.mean(spectrum) + 1e-10
+
+        low_mask = (freqs >= self.BAND_LOW[0]) & (freqs < self.BAND_LOW[1])
+        mid_mask = (freqs >= self.BAND_MID[0]) & (freqs < self.BAND_MID[1])
+        high_mask = freqs >= self.BAND_HIGH[0]
+
+        return {
+            "low": float(np.mean(spectrum[low_mask]) / total_energy) if np.any(low_mask) else 0.0,
+            "mid": float(np.mean(spectrum[mid_mask]) / total_energy) if np.any(mid_mask) else 0.0,
+            "high": float(np.mean(spectrum[high_mask]) / total_energy) if np.any(high_mask) else 0.0,
+        }
+
+    # ------------------------------------------------------------------
+    #  Legacy Features
+    # ------------------------------------------------------------------
+
+    def extract_energy(self, frame: np.ndarray) -> float:
+        return float(np.sqrt(np.mean(frame ** 2)))
+
+    def extract_bass_from_spectrum(
+        self, spectrum: np.ndarray, freqs: np.ndarray
+    ) -> float:
         bass_mask = (freqs >= self.BASS_FREQ[0]) & (freqs <= self.BASS_FREQ[1])
         if not np.any(bass_mask):
             return 0.0
-
-        bass_energy = np.mean(spec[bass_mask])
-        total_energy = np.mean(spec) + 1e-10  # avoid div-by-zero
-
+        bass_energy = np.mean(spectrum[bass_mask])
+        total_energy = np.mean(spectrum) + 1e-10
         return float(np.clip(bass_energy / total_energy, 0.0, 1.0))
 
-    def extract_energy(self, frame: np.ndarray) -> float:
-        """Extract overall signal energy as Root-Mean-Square (RMS)."""
-        return float(np.sqrt(np.mean(frame ** 2)))
-
-    def extract_onset(self, frame: np.ndarray) -> float:
-        """
-        Extract onset strength using spectral flux.
-
-        Spectral flux measures how quickly the frequency spectrum is changing,
-        which correlates strongly with rhythmic events like drum hits.
-        The result is normalized by total spectral energy.
-        """
-        spec = self._spectrum(frame)
-
+    def extract_onset_from_spectrum(self, spectrum: np.ndarray) -> float:
         if self.prev_spectrum is None:
-            self.prev_spectrum = spec
+            self.prev_spectrum = spectrum.copy()
             return 0.0
-
-        # Positive differences only (we care about energy *increase*)
-        diff = spec - self.prev_spectrum
+        diff = spectrum - self.prev_spectrum
         flux = np.sum(diff[diff > 0])
-
-        # Normalize so the value is roughly 0–1 regardless of song volume
-        normalized = flux / (np.sum(spec) + 1e-10)
-
-        self.prev_spectrum = spec
+        normalized = flux / (np.sum(spectrum) + 1e-10)
+        self.prev_spectrum = spectrum.copy()
         return float(normalized)
 
     def detect_beat(self, onset: float) -> bool:
-        """
-        Adaptive threshold beat detector.
-
-        Maintains a short history of recent onset values and triggers a beat
-        when the current onset significantly exceeds the recent median.
-        A cooldown prevents double-triggering on long transients.
-        """
         self.onset_history.append(onset)
-
-        # Not enough history yet → no beat
         if len(self.onset_history) < self.onset_history.maxlen:
             return False
-
-        # Dynamic threshold: median + 1.5 × standard deviation
         median = np.median(self.onset_history)
         std = np.std(self.onset_history)
         threshold = median + 1.5 * std
-
         now = time.time()
         if onset > threshold and (now - self.last_beat_time) > self.BEAT_COOLDOWN:
             self.last_beat_time = now
             return True
+        return False
+
+    # ------------------------------------------------------------------
+    #  Multi-Band Event Detection
+    # ------------------------------------------------------------------
+
+    def detect_band_events(self, bands: dict[str, float], silent: bool) -> List[str]:
+        events: List[str] = []
+
+        if not silent:
+            self.band_histories["low"].append(bands["low"])
+        if len(self.band_histories["low"]) >= 10 and not silent:
+            hist = self.band_histories["low"]
+            median = np.median(hist)
+            std = np.std(hist)
+            thresh = max(median + self.LOW_SPIKE_MULT * std, self.LOW_ABS_MIN)
+            if bands["low"] > thresh:
+                events.append("LOW")
+
+        if not silent:
+            self.band_histories["mid"].append(bands["mid"])
+        if len(self.band_histories["mid"]) >= self.MID_SUSTAINED_FRAMES and not silent:
+            recent = list(self.band_histories["mid"])[-self.MID_SUSTAINED_FRAMES:]
+            avg = np.mean(recent)
+            if avg > max(self.MID_SUSTAINED_THRESH, self.MID_ABS_MIN):
+                events.append("MID")
+
+        high_diff = bands["high"] - self.prev_band_levels["high"]
+        if not silent:
+            self.band_histories["high"].append(bands["high"])
+        if len(self.band_histories["high"]) >= 10 and not silent:
+            hist = self.band_histories["high"]
+            median = np.median(hist)
+            std = np.std(hist)
+            thresh = max(median + self.HIGH_SPIKE_MULT * std, self.HIGH_ABS_MIN)
+            if bands["high"] > thresh and high_diff > 0:
+                events.append("HIGH")
+
+        self.prev_band_levels = dict(bands)
+        return events
+
+    # ------------------------------------------------------------------
+    #  Silence Calibration & Gating
+    # ------------------------------------------------------------------
+
+    def calibrate_silence(self) -> None:
+        print("🔇 Calibrating silence floor... please be quiet for 2 seconds.")
+        energies = []
+        band_samples: dict[str, List[float]] = {"low": [], "mid": [], "high": []}
+
+        for _ in range(self.CALIBRATION_FRAMES):
+            frame = self.get_audio_input()
+            spec = self.compute_fft(frame)
+            freqs = self.get_frequencies(len(frame))
+            energies.append(self.extract_energy(frame))
+            bands = self.split_frequency_bands(spec, freqs)
+            for name, val in bands.items():
+                band_samples[name].append(val)
+
+        self.silence_floor = {
+            "energy": float(np.mean(energies)),
+            "bands": {name: float(np.mean(vals)) for name, vals in band_samples.items()},
+        }
+
+        print(f"   ✓ Energy floor: {self.silence_floor['energy']:.5f}")
+        for name, val in self.silence_floor["bands"].items():
+            print(f"   ✓ {name.upper()} floor:  {val:.5f}")
+        print()
+
+    def is_silence(self, energy: float, bands: dict[str, float]) -> bool:
+        if self.silence_floor is None:
+            return False
+
+        floor = max(
+            self.silence_floor["energy"] * self.SILENCE_MULT,
+            self.ABSOLUTE_SILENCE_ENERGY,
+        )
+
+        if energy < floor:
+            return True
+
+        band_floor = 0.02
+        if all(bands[b] < band_floor for b in bands):
+            return True
 
         return False
 
-    def analyze_frame(self, frame: np.ndarray) -> Dict:
-        """
-        Run full analysis on a single audio frame.
+    # ------------------------------------------------------------------
+    #  Frame Analysis
+    # ------------------------------------------------------------------
 
-        Returns a dictionary with all features. This is the primary API
-        for integrating with downstream lighting controllers.
-        """
+    def analyze_frame(self, frame: np.ndarray) -> Dict:
         energy = self.extract_energy(frame)
-        bass = self.extract_bass(frame)
-        onset = self.extract_onset(frame)
-        beat = self.detect_beat(onset)
+        spectrum = self.compute_fft(frame)
+        freqs = self.get_frequencies(len(frame))
+        bands = self.split_frequency_bands(spectrum, freqs)
+
+        silent = self.is_silence(energy, bands)
+        if silent:
+            self.silence_frame_count += 1
+        else:
+            self.silence_frame_count = 0
+
+        bass = self.extract_bass_from_spectrum(spectrum, freqs)
+        onset = self.extract_onset_from_spectrum(spectrum)
+        beat = self.detect_beat(onset) if not silent else False
+        band_events = self.detect_band_events(bands, silent)
 
         return {
             "timestamp": time.time(),
@@ -155,6 +354,9 @@ class AudioAnalyzer:
             "bass": bass,
             "onset": onset,
             "beat": beat,
+            "bands": bands,
+            "band_events": band_events,
+            "silent": silent,
         }
 
     # ------------------------------------------------------------------
@@ -162,58 +364,64 @@ class AudioAnalyzer:
     # ------------------------------------------------------------------
 
     def run(self, verbose: bool = False) -> None:
-        """
-        Start the real-time analysis loop.
-
-        Args:
-            verbose: If True, prints raw feature values alongside events.
-        """
         print("╔══════════════════════════════════════════╗")
-        print("║      🎵 Audio Analysis Engine v1.0       ║")
+        print("║      🎵 Audio Analysis Engine v2.5       ║")
         print("╚══════════════════════════════════════════╝")
         print(f"Sample Rate : {self.RATE} Hz")
         print(f"Buffer Size : {self.CHUNK} samples ({1000 * self.CHUNK / self.RATE:.1f} ms)")
-        print("Listening…  Press Ctrl+C to stop.\n")
+        if self.streamer:
+            print("Mode        : Streaming to WebSocket server")
+        print()
 
-        try:
-            while True:
-                # 1. Capture audio block (blocking read)
-                raw = self._stream.read(self.CHUNK, exception_on_overflow=False)
-                frame = np.frombuffer(raw, dtype=np.float32)
+        with self._stream:
+            self.calibrate_silence()
 
-                # 2. Analyze
-                features = self.analyze_frame(frame)
+            print("Listening…  Press Ctrl+C to stop.\n")
+            print(f"{'LOW':>6} | {'MID':>6} | {'HIGH':>6}  →  EVENTS")
+            print("-" * 45)
 
-                # 3. Build event messages
-                events = []
-                if features["beat"]:
-                    events.append("BEAT DETECTED")
-                if features["bass"] > self.BASS_THRESHOLD:
-                    events.append("BASS HIT")
-                if features["energy"] > self.ENERGY_THRESHOLD:
-                    events.append("HIGH ENERGY")
+            try:
+                while True:
+                    frame = self.get_audio_input()
+                    features = self.analyze_frame(frame)
 
-                # 4. Output
-                if events:
-                    line = " | ".join(events)
+                    if self.streamer:
+                        self.streamer.send(features)
+
+                    bands = features["bands"]
+                    band_events = features["band_events"]
+                    silent = features["silent"]
+
+                    line = (
+                        f"{bands['low']:>6.3f} | {bands['mid']:>6.3f} | {bands['high']:>6.3f}"
+                    )
+
+                    if silent:
+                        line += "  →  [silence]"
+                    elif band_events:
+                        line += f"  →  {' + '.join(band_events)}"
+                    else:
+                        line += "  →  -"
+
                     if verbose:
-                        line += (
-                            f"   [energy={features['energy']:.3f} "
-                            f"bass={features['bass']:.3f} "
-                            f"onset={features['onset']:.3f}]"
-                        )
+                        legacy = []
+                        if features["beat"]:
+                            legacy.append("BEAT")
+                        if features["bass"] > self.BASS_THRESHOLD:
+                            legacy.append("BASS")
+                        if features["energy"] > self.ENERGY_THRESHOLD:
+                            legacy.append("ENERGY")
+                        if legacy:
+                            line += f"   (legacy: {' '.join(legacy)})"
+
                     print(line)
 
-        except KeyboardInterrupt:
-            print("\n👋 Caught interrupt signal.")
-        finally:
-            self.cleanup()
+            except KeyboardInterrupt:
+                print("\n👋 Caught interrupt signal.")
+            finally:
+                self.cleanup()
 
     def cleanup(self) -> None:
-        """Release audio resources cleanly."""
-        self._stream.stop_stream()
-        self._stream.close()
-        self._pa.terminate()
         print("✅ Audio engine stopped.")
 
 
@@ -222,6 +430,33 @@ class AudioAnalyzer:
 # ===================================================================
 
 if __name__ == "__main__":
-    # Set verbose=True to see raw feature numbers (useful for tuning thresholds)
-    analyzer = AudioAnalyzer()
-    analyzer.run(verbose=False)
+    parser = argparse.ArgumentParser(description="Real-time audio analysis engine")
+    parser.add_argument(
+        "--stream",
+        action="store_true",
+        help="Stream features to the FastAPI WebSocket server (for /simulator)",
+    )
+    parser.add_argument(
+        "--server",
+        default="ws://localhost:8000/ws/local_analyzer",
+        help="WebSocket server URI to stream to",
+    )
+    parser.add_argument(
+        "--loopback",
+        action="store_true",
+        help="Use Windows WASAPI loopback to capture system audio (Speakers) instead of Mic",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print legacy feature tags alongside band output",
+    )
+    args = parser.parse_args()
+
+    streamer = None
+    if args.stream:
+        streamer = FeatureStreamer(args.server)
+        time.sleep(0.5)
+
+    analyzer = AudioAnalyzer(streamer=streamer, loopback=args.loopback)
+    analyzer.run(verbose=args.verbose)

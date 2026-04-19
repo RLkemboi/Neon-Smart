@@ -1,5 +1,6 @@
 numpy>=1.24.0
 PyAudio>=0.2.13
+sounddevice>=0.4.6
 fastapi>=0.104.0
 uvicorn[standard]>=0.24.0
 websockets>=12.0
